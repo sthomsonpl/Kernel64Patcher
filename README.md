@@ -13,7 +13,7 @@ make
         -f              Patch AppleFirmwareUpdate img4 signature check
         -s              Patch SPUFirmwareValidation (iOS 15 Only)
         -r              Patch RootVPNotAuthenticatedAfterMounting (iOS 15 Only)
-        -o              Patch could_not_authenticate_personalized_root_hash (iOS 15 Only)
+        -o              Patch personalized root hash authentication (iOS 15+, including iOS 17)
         -e              Patch root volume seal is broken (iOS 15 Only)
         -u              Patch update_rootfs_rw (iOS 15 Only)
         -p              Patch AMFIInitializeLocalSigningPublicKey (iOS 15 Only)
@@ -26,3 +26,4 @@ make
 ## Credits/Thanks
 * xerub for patchfinder64
 * iH8sn0w for code
+* pwnerblu for the Kernel64Patcher fork

@@ -803,6 +803,117 @@ cbz_ref64_back(const uint8_t *buf, addr_t start, size_t length) {
     return 0;
 }
 
+static int
+decode_arm64_branch_target(uint32_t instruction, addr_t pc,
+                           unsigned immediate_bits, addr_t *target) {
+    if (!target || immediate_bits == 0 || immediate_bits >= 63) {
+        return -1;
+    }
+
+    uint64_t immediate_mask = (1ULL << immediate_bits) - 1;
+    int64_t immediate = instruction & immediate_mask;
+    int64_t sign_bit = 1LL << (immediate_bits - 1);
+    if (immediate & sign_bit) {
+        immediate |= ~((int64_t)immediate_mask);
+    }
+
+    int64_t destination = (int64_t)pc + immediate * 4;
+    if (destination < 0) {
+        return -1;
+    }
+    *target = (addr_t)destination;
+    return 0;
+}
+
+static int
+patch_modern_personalized_root_hash_result(void *kernel_buf,
+                                           size_t kernel_len,
+                                           addr_t success_ref) {
+    const uint8_t *buf = kernel_buf;
+    addr_t lower = success_ref > 20 * 4 ? success_ref - 20 * 4 : 0;
+    addr_t result_branch = 0;
+    addr_t success_block = 0;
+    unsigned matches = 0;
+
+    for (addr_t off = success_ref; off >= lower + 4; off -= 4) {
+        addr_t candidate = off - 4;
+        if (candidate + 4 > kernel_len) {
+            continue;
+        }
+
+        uint32_t instruction = *(const uint32_t *)(buf + candidate);
+        /* CBZ W24, success. Keep the register and 32-bit form strict. */
+        if ((instruction & 0xFF00001F) != 0x34000018) {
+            continue;
+        }
+
+        int32_t imm19 = (instruction >> 5) & 0x7FFFF;
+        addr_t target = 0;
+        if (decode_arm64_branch_target((uint32_t)imm19, candidate, 19,
+                                       &target) != 0 ||
+            target <= candidate || target > success_ref ||
+            success_ref - target > 0x40) {
+            continue;
+        }
+
+        result_branch = candidate;
+        success_block = target;
+        matches++;
+    }
+
+    if (matches != 1) {
+        printf("%s: Expected one modern CBZ W24 success branch, found %u\n",
+               __FUNCTION__, matches);
+        return -1;
+    }
+
+    if (success_ref < 4 || success_ref + 12 > kernel_len) {
+        printf("%s: Modern success xref is truncated\n", __FUNCTION__);
+        return -1;
+    }
+
+    /* xref64 points at the ADD in the usual ADRP/ADD string reference. */
+    uint32_t adrp = *(const uint32_t *)(buf + success_ref - 4);
+    uint32_t add = *(const uint32_t *)(buf + success_ref);
+    uint32_t call = *(const uint32_t *)(buf + success_ref + 4);
+    uint32_t leave_success = *(const uint32_t *)(buf + success_ref + 8);
+    if ((adrp & 0x9F000000) != 0x90000000 ||
+        (add & 0xFFC00000) != 0x91000000 ||
+        (call & 0xFC000000) != 0x94000000 ||
+        (leave_success & 0xFC000000) != 0x14000000) {
+        printf("%s: Modern success log block failed instruction validation\n",
+               __FUNCTION__);
+        return -1;
+    }
+
+    addr_t zero_return = 0;
+    if (decode_arm64_branch_target(leave_success & 0x03FFFFFF,
+                                   success_ref + 8, 26,
+                                   &zero_return) != 0 ||
+        zero_return + 4 > kernel_len ||
+        *(const uint32_t *)(buf + zero_return) != 0x52800000) {
+        printf("%s: Modern success block does not lead to MOV W0, #0\n",
+               __FUNCTION__);
+        return -1;
+    }
+
+    uint32_t replacement = arm64_branch_instruction(result_branch,
+                                                      success_block);
+    if (replacement == *(const uint32_t *)(buf + result_branch) ||
+        (replacement & 0xFC000000) != 0x14000000) {
+        printf("%s: Refusing invalid or idempotent modern branch patch\n",
+               __FUNCTION__);
+        return -1;
+    }
+
+    printf("%s: Modern result branch at %p -> success block %p\n",
+           __FUNCTION__, (void *)result_branch, (void *)success_block);
+    printf("%s: Patching CBZ W24 to unconditional branch (0x%08x)\n",
+           __FUNCTION__, replacement);
+    *(uint32_t *)((uint8_t *)kernel_buf + result_branch) = replacement;
+    return 0;
+}
+
 //iOS 15 "could not authenticate personalized root hash!" patch
 int get_could_not_authenticate_personalized_root_hash_patch(void* kernel_buf,size_t kernel_len) {
 
@@ -835,7 +946,6 @@ int get_could_not_authenticate_personalized_root_hash_patch(void* kernel_buf,siz
         return -1;
     }
     printf("%s: Found previous cbz at %p\n",__FUNCTION__, (void*) branch_target);
-    branch_target++;
 
     //get patching offset for new branch
     char roothash_failed_string[sizeof("could not authenticate personalized root hash!")] = "could not authenticate personalized root hash!";
@@ -868,11 +978,15 @@ int get_could_not_authenticate_personalized_root_hash_patch(void* kernel_buf,siz
     }
 
     if (!patch_loc) {
-        printf("%s: Could not find cbz target\n",__FUNCTION__);
-        return -1;
+        printf("%s: Legacy layout not found; trying modern result layout\n",
+               __FUNCTION__);
+        return patch_modern_personalized_root_hash_result(
+            kernel_buf, kernel_len, roothash_authenticated_ref);
     }
 
     printf("%s: Patching root hash check at %p\n",__FUNCTION__, (void*) patch_loc);
+    /* Preserve the legacy patch calculation byte-for-byte for older kernels. */
+    branch_target++;
     *((uint32_t *) (kernel_buf + patch_loc)) = arm64_branch_instruction((uintptr_t) patch_loc, (uintptr_t) branch_target);
 
     return 0;
@@ -1204,7 +1318,7 @@ int main(int argc, char **argv) {
         printf("\t-r\t\tPatch RootVPNotAuthenticatedAfterMounting (iOS 15 Only)\n");
         printf("\t-w\t\tPatch image4 validation callback (iOS 15+ Only)\n");
         printf("\t-we\t\tPatch image4 validation callback for arm64e (iOS 15+ Only)\n");
-        printf("\t-o\t\tPatch could_not_authenticate_personalized_root_hash (iOS 15 Only)\n");
+        printf("\t-o\t\tPatch personalized root hash authentication (iOS 15+, including iOS 17)\n");
         printf("\t-e\t\tPatch root volume seal is broken (iOS 15 Only)\n");
         printf("\t-u\t\tPatch update_rootfs_rw (iOS 15 Only)\n");
         printf("\t-ue\t\tPatch unencrypted data volume is not allowed (iOS 15 Only)\n");
@@ -1256,6 +1370,7 @@ int main(int argc, char **argv) {
         memmove(kernel_buf,kernel_buf+28,kernel_len);
     }
     
+    int requested_patch_failed = 0;
     for(int i=0;i<argc;i++) {
         if(strcmp(argv[i], "-a") == 0) {
             printf("Kernel: Adding AMFI_get_out_of_my_way patch...\n");
@@ -1303,7 +1418,10 @@ int main(int argc, char **argv) {
         }
         if(strcmp(argv[i], "-o") == 0) {
             printf("Kernel: Adding could_not_authenticate_personalized_root_hash patch...\n");
-            get_could_not_authenticate_personalized_root_hash_patch(kernel_buf,kernel_len);
+            if (get_could_not_authenticate_personalized_root_hash_patch(
+                    kernel_buf, kernel_len) != 0) {
+                requested_patch_failed = 1;
+            }
         }
         if(strcmp(argv[i], "-e") == 0) {
             printf("Kernel: Adding root volume seal is broken patch...\n");
@@ -1357,6 +1475,13 @@ int main(int argc, char **argv) {
             printf("Kernel: Adding snapshot patch patch...\n");
             pathSnapshot(kernel_buf,kernel_len);
         }
+    }
+
+    if (requested_patch_failed) {
+        printf("%s: A requested strict patch failed; refusing output\n",
+               __FUNCTION__);
+        free(kernel_buf);
+        return -1;
     }
     
     /* Write patched kernel */
