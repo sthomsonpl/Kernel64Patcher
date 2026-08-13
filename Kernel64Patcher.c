@@ -825,6 +825,92 @@ decode_arm64_branch_target(uint32_t instruction, addr_t pc,
     return 0;
 }
 
+/*
+ * iOS 17 asks AppleSEPKeyStore for memento/special-bag state through the
+ * selector-139 wrapper.  iOS 16.5.1 has no equivalent request and is already
+ * known to boot with the same newer SEP.  Make only this optional query report
+ * kIOReturnUnsupported before transport so the caller can use its legacy
+ * absence path.  Do not fabricate success and do not alter a runtime bag
+ * handle.
+ *
+ * This finder intentionally matches the complete arm64e wrapper prefix and
+ * its opcode-24 request setup.  It also requires exactly one BL caller and
+ * refuses an already-patched or structurally different kernel.
+ */
+static unsigned
+count_bl_callers(const uint8_t *buf, size_t kernel_len, addr_t target) {
+    unsigned callers = 0;
+
+    for (addr_t off = 0; off + sizeof(uint32_t) <= kernel_len; off += 4) {
+        uint32_t instruction = *(const uint32_t *)(buf + off);
+        addr_t destination = 0;
+
+        if ((instruction & 0xFC000000) != 0x94000000 ||
+            decode_arm64_branch_target(instruction & 0x03FFFFFF, off, 26,
+                                       &destination) != 0) {
+            continue;
+        }
+        if (destination == target) {
+            callers++;
+        }
+    }
+    return callers;
+}
+
+static int
+get_sep_special_bag_request_patch(void *kernel_buf, size_t kernel_len) {
+    static const uint32_t wrapper_prefix[] = {
+        0xD503237F, /* PACIBSP */
+        0xD10103FF, /* SUB SP, SP, #0x40 */
+        0xA90157F6, /* STP X22, X21, [SP, #0x10] */
+        0xA9024FF4, /* STP X20, X19, [SP, #0x20] */
+        0xA9037BFD, /* STP X29, X30, [SP, #0x30] */
+        0x9100C3FD, /* ADD X29, SP, #0x30 */
+    };
+    static const uint32_t opcode_24_setup[] = {
+        0xAA1003E0, /* MOV X0, X16 */
+        0xD2800001, /* MOV X1, #0 */
+        0xAA1503E2, /* MOV X2, X21 */
+        0x52800303, /* MOV W3, #0x18 */
+        0xAA1403E4, /* MOV X4, X20 */
+        0xD2800005, /* MOV X5, #0 */
+        0x52800006, /* MOV W6, #0 */
+        0xAA1303E7, /* MOV X7, X19 */
+    };
+    const uint8_t *buf = kernel_buf;
+    addr_t candidate = 0;
+    unsigned matches = 0;
+
+    for (addr_t off = 0; off + 0x94 <= kernel_len; off += 4) {
+        if (memcmp(buf + off, wrapper_prefix, sizeof(wrapper_prefix)) != 0 ||
+            memcmp(buf + off + 0x70, opcode_24_setup,
+                   sizeof(opcode_24_setup)) != 0 ||
+            (*(const uint32_t *)(buf + off + 0x90) & 0xFC000000) !=
+                0x94000000) {
+            continue;
+        }
+        if (count_bl_callers(buf, kernel_len, off) != 1) {
+            continue;
+        }
+        candidate = off;
+        matches++;
+    }
+
+    if (matches != 1) {
+        printf("%s: Expected one selector-139 opcode-24 wrapper, found %u\n",
+               __FUNCTION__, matches);
+        return -1;
+    }
+
+    printf("%s: Patching selector-139 opcode-24 wrapper at 0x%llx "
+           "to return kIOReturnUnsupported\n", __FUNCTION__,
+           (unsigned long long)candidate);
+    *(uint32_t *)((uint8_t *)kernel_buf + candidate) = 0x528058E0;
+    *(uint32_t *)((uint8_t *)kernel_buf + candidate + 4) = 0x72BC0000;
+    *(uint32_t *)((uint8_t *)kernel_buf + candidate + 8) = 0xD65F03C0;
+    return 0;
+}
+
 static int
 patch_modern_personalized_root_hash_result(void *kernel_buf,
                                            size_t kernel_len,
@@ -1360,6 +1446,7 @@ int main(int argc, char **argv) {
         printf("\t-o\t\tPatch personalized root hash authentication (iOS 15+, including iOS 17)\n");
         printf("\t-e\t\tPatch root volume seal is broken (iOS 15 Only)\n");
         printf("\t-u\t\tPatch update_rootfs_rw (iOS 15 Only)\n");
+        printf("\t--ssbrp\tPatch the iOS 17 SEP special-bag request\n");
         printf("\t-ue\t\tPatch unencrypted data volume is not allowed (iOS 15 Only)\n");
         printf("\t-p\t\tPatch AMFIInitializeLocalSigningPublicKey (iOS 15 Only)\n");
         printf("\t-h\t\tPatch is_root_hash_authentication_required_ios (iOS 16 only)\n");
@@ -1459,6 +1546,13 @@ int main(int argc, char **argv) {
         if(strcmp(argv[i], "-we") == 0) {
             printf("Kernel: Adding image4 callback patch (arm64e)...\n");
             cryptex_patch_arm64e(kernel_buf,kernel_len);
+        }
+        if(strcmp(argv[i], "--ssbrp") == 0) {
+            printf("Kernel: Adding iOS 17 SEP special-bag request patch...\n");
+            if (get_sep_special_bag_request_patch(kernel_buf,
+                                                  kernel_len) != 0) {
+                requested_patch_failed = 1;
+            }
         }
         if(strcmp(argv[i], "-o") == 0) {
             printf("Kernel: Adding could_not_authenticate_personalized_root_hash patch...\n");

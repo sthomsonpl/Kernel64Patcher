@@ -19,6 +19,7 @@ make
         -p              Patch AMFIInitializeLocalSigningPublicKey (iOS 15 Only)
         -h              Patch is_root_hash_authentication_required_ios (iOS 16 only)
         -l              Patch launchd path
+        --ssbrp         Patch the iOS 17 SEP special-bag request
         -t              Patch tfp0
         -d              Patch developer mode
 ```
